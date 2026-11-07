@@ -27,51 +27,73 @@ Projetos organizados por domínio técnico, arquitetura e principais desafios de
 
 | Projeto | Stack | Arquitetura | Foco de Engenharia | Detalhes |
 | :--- | :--- | :--- | :--- | :--- |
-| **[next bank](https://github.com/renatomf/next-bank)**<br><sub>⭐⭐⭐⭐⭐</sub> | `Flutter` · `Dart` · `Riverpod` · `GoRouter` · `Dio` · `Freezed` · `Node.js` · `TypeScript` · `Fastify` · `Zod` · `PostgreSQL` · `dbmate` · `Next.js` · `Turborepo` · `Docker` · `GitHub Actions` · `Sentry` | Modular Monolith + Hexagonal Architecture + DDD na API · Clean Architecture por feature no app Flutter | Double-entry ledger · idempotência · controle de concorrência · threat model (ASVS L2 / MASVS) · rotação de tokens · LGPD · TDD | Banco digital com app Flutter, API e backoffice: Pix sem duplicidade, saldo e extrato vindos de um ledger que só aceita inclusão e segurança em cada camada, construído com as práticas de um banco em produção. Em construção (V1). Arquitetura detalhada abaixo. |
+| **[next bank](https://github.com/renatomf/next-bank)**<br><sub>⭐⭐⭐⭐⭐</sub> | `Flutter` · `Dart` · `Riverpod` · `GoRouter` · `Dio` · `Node.js` · `TypeScript` · `Fastify` · `Zod` · `PostgreSQL` · `dbmate` · `OpenTelemetry` · `Next.js 16` · `React 19` · `Tailwind CSS` · `shadcn/ui` · `Playwright` · `Docker` · `GitHub Actions` · `Sentry` · `Render` · `Neon` · `Vercel` | Modular Monolith + Hexagonal Architecture + DDD na API · Clean Architecture por feature no app Flutter · BFF em Next.js no backoffice · Outbox e Inbox | Double-entry ledger · idempotência · controle de concorrência · Pix assíncrono com conciliação · dupla aprovação · threat model (ASVS L2 / MASVS) · MFA · LGPD · TDD · teste de caos | Banco digital publicado, com app Flutter, API, simulador do Bacen e backoffice: Pix interno e para outros bancos sem duplicidade, conciliação diária com o SPI e uma equipe que trabalha com dupla aprovação e trilha de auditoria. 4 versões publicadas, mais de 3.300 testes e demo pública. Arquitetura detalhada abaixo. |
 
 <details>
 <summary><b>next bank — arquitetura em detalhe</b></summary>
 
 <br>
 
-**Monorepo Turborepo** com `apps/mobile` (Flutter), `apps/api` (Node.js + Fastify) e, na fase 3, o backoffice em Next.js com perfis de acesso e dupla aprovação.
+**Monorepo com pnpm workspaces:** `apps/mobile` (Flutter), `apps/api` (Fastify), `apps/backoffice` (Next.js), `apps/simulator` (o Bacen: SPI e DICT), `packages/contracts` (OpenAPI e cliente Dart gerado) e `packages/design_system` (tokens e componentes do app).
 
-**API: monólito modular com arquitetura hexagonal.** Domínio dividido em contextos delimitados — `identity`, `accounts`, `ledger`, `payments` e `audit` — cada um com as mesmas fronteiras:
+**Em produção, sem custo:** a API, os laços em segundo plano e o simulador num único serviço no Render; Postgres 17 no Neon; backoffice na Vercel. Cada escolha de hospedagem tem ADR com as consequências negativas.
+
+**Versões publicadas:** `v1.0.0` (cadastro, conta, ledger, Pix interno, extrato) · `v1.1.0` (QR Code, recarga, biometria, comprovante compartilhado) · `v1.2.0` (Pix para outros bancos, agendamento, conciliação, trace) · `v1.3.0` (backoffice).
+
+**API: monólito modular com arquitetura hexagonal.** Nove contextos delimitados (`identity`, `accounts`, `ledger`, `payments`, `top-ups`, `reconciliation`, `staff`, `operations` e `audit`), cada um com as mesmas fronteiras:
 
 ```
 apps/api/src/modules/<módulo>/
-├── domain/ # regras puras: agregados, invariantes, erros do catálogo
-├── application/ # casos de uso + portas (ports.ts)
-├── infrastructure/ # adaptadores: Postgres (SQL puro), argon2id, jose, AES-GCM
-├── http/ # rotas Fastify com schemas Zod / OpenAPI
-└── index.ts # API pública do módulo
+├── domain/          # regras puras: agregados, invariantes, erros do catálogo
+├── application/     # casos de uso + portas (ports.ts) que o chamador define
+├── infrastructure/  # adaptadores: Postgres (SQL puro), argon2id, jose, AES-GCM
+├── http/            # rotas Fastify com schemas Zod / OpenAPI
+└── index.ts         # API pública do módulo
 ```
 
 - **Fronteiras verificadas no CI:** dependency-cruiser na API e teste de arquitetura em Dart no app; violação quebra o build.
-- **SQL puro com `pg` e migrations `dbmate`**, sem ORM: queries parametrizadas, um schema por contexto e índices conferidos com `EXPLAIN ANALYZE`.
-- **Casos de uso entre módulos** (cadastro de cliente = identidade + conta + contas do ledger) compostos numa unit of work transacional.
-- **Contrato OpenAPI** gerado a partir dos schemas e erros no formato Problem Details, sem stack trace nem detalhes internos.
+- **SQL puro com `pg` e migrations `dbmate`**, sem ORM: queries parametrizadas, um schema por contexto e índices conferidos com `EXPLAIN ANALYZE` e com testes de plano de execução.
+- **Casos de uso entre módulos** compostos numa unit of work transacional; um módulo só fala com outro por portas que ele mesmo define.
+- **Contrato único:** o OpenAPI sai dos schemas Zod e gera o cliente Dart do app e os tipos TypeScript do backoffice; o CI falha se divergir. Erros no formato Problem Details, sem stack trace nem detalhes internos.
+
+**Pix assíncrono, como num banco real.**
+
+- **Simulador do Bacen** com SPI e DICT que falham de propósito: latência, timeout, recusa e silêncio.
+- **Outbox e inbox:** o débito e a mensagem para o SPI são gravados na mesma transação, e a resposta é aplicada uma vez só, venha por webhook assinado (HMAC-SHA256 com carimbo de tempo) ou por consulta de status.
+- **Nunca estornar às cegas:** sem recusa confirmada, o Pix espera a consulta de status e a conciliação; o dinheiro fica numa conta transitória até o fim.
+- **Conciliação diária** contra o arquivo de liquidação do SPI; cada divergência vira uma exceção para a equipe resolver no backoffice.
+- **Teste de caos no CI:** mil Pix sob 30% de falhas injetadas e uma hora sem o SPI, sem um centavo perdido ou duplicado.
+
+**Backoffice: o banco por dentro.**
+
+- **Next.js 16 como BFF:** Server Components para leitura, Server Actions para comandos, sessão em cookie `httpOnly` e `SameSite=Strict`, origem conferida contra CSRF e CSP sem `unsafe-inline`.
+- **Equipe com MFA (TOTP) obrigatório** e três papéis verificados no servidor: o operador pede, o analista decide, o admin gerencia a equipe e não vê clientes.
+- **Dupla aprovação (maker-checker)** no desbloqueio de conta, no estorno de Pix e na resolução da conciliação: quem pede nunca aprova, garantido no domínio e num `CHECK` do banco; dois analistas aprovando juntos geram um efeito só.
+- **Dados mascarados** e cada consulta a um cliente registrada; **trilha de auditoria** só por inclusão, por cliente, por membro da equipe ou por pedido.
+- **Home com a fila de trabalho** de cada papel, com o prazo de cada pedido.
 
 **App Flutter: Clean Architecture por feature.**
 
 - `domain/` em Dart puro (entidades e interfaces de repositório), `data/` implementa as interfaces e `presentation/` (providers Riverpod e widgets) depende só do domínio.
-- Features não importam outras features; `main.dart` é a única raiz de composição.
-- Navegação com GoRouter, HTTP com Dio e modelos imutáveis com Freezed; tokens só em Keychain/Keystore e build de release ofuscado.
+- Features não importam outras features; `main.dart` é a única raiz de composição; design system próprio, com o teste de arquitetura barrando cor literal fora dele.
+- Pix por chave e por QR Code (BR Code), recarga, agendamentos, biometria e comprovante compartilhado; tokens só no Keychain/Keystore, captura de tela bloqueada e build ofuscado no release.
 
 **Integridade financeira.**
 
 - **Ledger de partidas dobradas append-only:** saldo e extrato derivam dos lançamentos; correção só por estorno.
 - **`Money` em centavos inteiros:** ponto flutuante para valores é proibido.
-- **Pix idempotente:** chave de idempotência + fingerprint HMAC da requisição; reenviar após queda de rede não duplica a transferência.
+- **Idempotência em todo comando financeiro:** chave de idempotência + fingerprint HMAC da requisição; reenviar após queda de rede não duplica.
 - **Controle de concorrência:** transação única com locks em ordem determinística impede saldo negativo, provado por testes com requisições simultâneas sobre o mesmo saldo.
-- Domínio do Pix com chaves, EndToEndId e limites de transferência modelados explicitamente.
 
 **Segurança desde o projeto.**
 
-- **Threat model + OWASP ASVS L2 / MASVS:** toda ameaça nova vira uma linha no threat model e um teste.
-- **Autenticação:** senha e PIN com argon2id, PIN de transação validado no servidor com bloqueio por tentativas, access token JWT (jose) e refresh token com rotação e detecção de reuso.
-- **LGPD:** CPF e chaves Pix criptografados com AES-GCM e redação automática de PII nos logs (Pino) e no Sentry.
+- **Threat model com 91 ameaças + OWASP ASVS L2 / MASVS:** toda ameaça nova vira uma linha no threat model e um teste escrito antes da defesa.
+- **Autenticação:** senha e PIN com argon2id, PIN de transação validado no servidor com bloqueio por tentativas, JWT (jose) e refresh token com rotação e detecção de reuso.
+- **LGPD:** CPF e chaves Pix criptografados com AES-GCM e redação automática de PII nos logs (Pino), no Sentry e no trace.
 - **Autorização negada por padrão:** todo recurso tem teste de IDOR (usuário A acessando dado de B → 404).
+- **OWASP ZAP baseline** contra a API e o backoffice publicados, sem falhas.
+
+**Observabilidade e operação.** `requestId` do app ao banco, logs JSON, Sentry com release, trace com OpenTelemetry sem dado pessoal, deploy com migrations antes do código e smoke test, `/health` com o commit publicado e performance medida em produção.
 
 **Estratégia de testes (TDD).**
 
@@ -80,13 +102,16 @@ apps/api/src/modules/<módulo>/
 | Domínio | TDD estrito: cada invariante e cada erro do catálogo vira teste |
 | Casos de uso | Portas falsas e `Clock` controlável |
 | API | Outside-in: o teste HTTP contra Postgres real (Docker) é escrito antes da rota |
-| Segurança | IDOR, idempotência, concorrência, rate limit, reuso de refresh token e bloqueio de PIN — o teste do ataque vem antes da defesa |
+| Segurança | IDOR, idempotência, concorrência, rate limit, reuso de refresh token, bloqueio de PIN, CSRF e autoaprovação — o teste do ataque vem antes da defesa |
+| Caos | Mil Pix sob falhas injetadas e um dia de divergências na conciliação |
 | Flutter | TDD em notifiers e repositórios + teste de arquitetura |
-| E2E | Fluxo crítico: login → Pix → comprovante → extrato |
+| E2E | App num emulador Android (login → Pix → comprovante → extrato) e backoffice no Playwright (dupla aprovação), em todo PR |
 
-**CI obrigatório para merge:** lint, typecheck e `flutter analyze` sem warnings, cobertura mínima em `domain/` e `application/`, gitleaks (segredos, também no pre-commit), Semgrep (SAST) e osv-scanner (dependências).
+**CI obrigatório para merge:** lint, typecheck e `flutter analyze` sem warnings, cobertura mínima de 90% em `domain/` e `application/`, gitleaks (segredos, também no pre-commit), Semgrep (SAST) e osv-scanner (dependências).
 
-**Engenharia como prática:** desenho de cada fatia antes do código, ADRs com alternativas e consequências, modelo de domínio, diagramas C4 e de sequência, Conventional Commits com o ciclo TDD visível no histórico e changelog.
+**Engenharia como prática:** desenho de cada fatia aprovado antes do código, 20 ADRs com alternativas e consequências, modelo de domínio, diagramas C4 e de sequência, 53 achados registrados com a regra de processo que cada um gerou, Conventional Commits com o ciclo TDD visível no histórico e changelog.
+
+**Veja:** [README com a arquitetura](https://github.com/renatomf/next-bank#readme) · [galeria de todas as telas](https://github.com/renatomf/next-bank/blob/main/docs/screenshots/README.md) · [ADRs](https://github.com/renatomf/next-bank/tree/main/docs/adr)
 
 </details>
 
