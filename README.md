@@ -115,6 +115,68 @@ apps/api/src/modules/<módulo>/
 
 </details>
 
+| Projeto | Stack | Arquitetura | Foco de Engenharia | Detalhes |
+| :--- | :--- | :--- | :--- | :--- |
+| **[Axion](https://github.com/renatomf/axion)**<br><sub>⭐⭐⭐⭐⭐ · 🚧 em andamento</sub> | `Java 25` · `Spring Boot 4` · `Spring Modulith` · `Spring Security` · `JdbcClient` · `PostgreSQL 17` · `Flyway` · `Keycloak` · `Testcontainers` · `jqwik` · `ArchUnit` · `PIT` · `Tink` · `Bucket4j` · `OpenAPI` · `Docker` · `GitHub Actions` | Modular Monolith (Spring Modulith) · contract-first · Transactional Outbox e Inbox · simulador dos trilhos em processo separado · Row-Level Security por tenant | Double-entry ledger com 7 invariantes · idempotência provada · concorrência · webhooks assinados com SSRF defense · multi-tenancy · injeção de falhas · mutation testing · auditoria em cadeia de hash | Plataforma API-first de cobrança e recebíveis sobre Pix, no estilo Stripe: cobranças com BR Code, liquidação assíncrona por um simulador do SPI que falha de propósito, ledger de partidas dobradas e webhooks com retry e replay. **Em andamento:** backend da fase 1 (integridade financeira) concluído; console e app mobile são os próximos. Arquitetura detalhada abaixo. |
+
+<details>
+<summary><b>Axion — arquitetura em detalhe (o que já está pronto)</b></summary>
+
+<br>
+
+**Dois serviços:** `services/core` (a autoridade sobre o dinheiro: monólito modular em Java 25 / Spring Boot 4) e `services/rails-simulator` (o Bacen: SPI, DICT e pagador simulados, num processo separado de propósito, para que timeout, duplicata e indisponibilidade sejam reais).
+
+**Status:** fase 0 (fundação, `v0.0.1`) concluída; fase 1 com os blocos A a G prontos — domínio, ledger, tenancy e acesso, idempotência, simulador, cobrança e liquidação, eventos, webhooks, auditoria e notificações ao vivo. Próximos: console Next.js (BFF), app Expo, split, subcontas e saga de repasse.
+
+**Core: monólito modular com Spring Modulith** ([ADR](https://github.com/renatomf/axion/blob/main/docs/adr/0002-modular-monolith.md)). 14 módulos (`ledger`, `tenancy`, `access`, `idempotency`, `billing`, `risk`, `rails`, `events`, `webhooks`, `audit`, `notifications`, `shared`, `web` e `observability`), cada um com uma API pública (`LedgerApi`, `BillingApi`…) e as mesmas camadas:
+
+```
+services/core/src/main/java/dev/axion/core/<módulo>/
+├── domain/          # Java puro: agregados, invariantes, máquinas de estado
+├── application/     # casos de uso e jobs
+├── persistence/     # JdbcClient com SQL explícito, sem ORM no caminho do dinheiro
+├── web/             # controllers contract-first (OpenAPI)
+└── <Módulo>Api.java # a única porta de entrada para os outros módulos
+```
+
+- **Fronteiras verificadas em teste** com Spring Modulith e ArchUnit (domínio puro, injeção por construtor, `Clock` injetado).
+- **Um schema e um papel de banco por módulo:** cada API troca para o papel do módulo com `SET LOCAL ROLE`; o login do app é `NOINHERIT`.
+- **Contract-first:** OpenAPI para `/v1` (tenants, API key) e `/internal` (membros, Keycloak), com Spectral e regras próprias no CI.
+
+**Integridade financeira.**
+
+- **Ledger de partidas dobradas com 7 invariantes:** lançamento que não fecha é barrado no construtor e num trigger diferido no commit; o papel do ledger não tem `UPDATE` nem `DELETE`; saldo nunca negativo por update condicional atômico; verificador agendado recalcula tudo.
+- **`Money` em unidades mínimas** com testes de propriedade (jqwik) e **mutation testing com PIT** no ledger (limite de 90%, diário no CI).
+- **Prova de concorrência:** 100 débitos simultâneos sobre um saldo, ordem fixa de locks e teste de deadlock.
+- **Idempotência:** `Idempotency-Key` obrigatória em toda escrita da `/v1`, resposta guardada na mesma transação; 50 repetições em paralelo geram um único efeito.
+
+**Pix assíncrono, como num banco real.**
+
+- **Cobrança Pix com BR Code dinâmico** (EMV + CRC16), regras de risco antes da cobrança existir e liquidação numa transação só: cobrança `PAID` + pagamento + lançamento no ledger + evento no outbox.
+- **Simulador do SPI** com callbacks entregues pelo menos uma vez, assinados com **Ed25519 (RFC 9421)**, e uma **API de caos** (latência, falhas, perdas, duplicatas, reordenação, indisponibilidade).
+- **Inbox + camada anticorrupção:** créditos deduplicados pelo `EndToEndId`; pagamento atrasado é creditado e sinalizado, nunca perdido; estornos totais e parciais por lançamento reverso.
+- **Suíte de injeção de falhas no CI:** inclusive o core morto logo depois do commit, com o webhook entregue depois do restart.
+
+**Eventos e webhooks no padrão Stripe.**
+
+- **Outbox transacional** com o registro de publicações do Spring Modulith e consumidores idempotentes.
+- Fila no PostgreSQL com `SKIP LOCKED`, envelope CloudEvents, **HMAC-SHA256 com timestamp** (Standard Webhooks), backoff exponencial, desativação de endpoint, log de 30 dias e replay manual.
+- **Defesa contra SSRF** no cadastro e a cada conexão; segredos criptografados com Tink, exibidos uma vez e rotacionados com carência.
+- **Notificações ao vivo** por SSE, retomáveis com `Last-Event-ID`.
+
+**Segurança desde o projeto.**
+
+- **Multi-tenancy com Row-Level Security** e ambientes `test`/`live`; um teste percorre **todas as operações do OpenAPI** tentando acesso entre tenants (sempre `404`).
+- **API keys** com prefixo, checksum CRC32, hash, escopos, rotação e revogação; **Keycloak** (OIDC, MFA) com **step-up** RFC 9470; deny-by-default.
+- **Rate limiting** por tenant, chave e membro (Bucket4j); **trilha de auditoria em cadeia de hash** verificada toda noite, com runbook.
+- Fora do escopo PCI por decisão: nunca toca dado de cartão.
+
+**Qualidade e processo.** Cerca de 1.800 métodos de teste contra PostgreSQL e Keycloak reais (Testcontainers); `./gradlew build` falha em Spotless, Error Prone, NullAway/JSpecify ou qualquer warning; Gitleaks, CodeQL, Dependabot e Trivy no CI; 7 design docs e ADRs antes do código, 71 migrations Flyway e mais de 900 commits assinados, um item do roadmap por PR.
+
+**Veja:** [README com a arquitetura](https://github.com/renatomf/axion#readme) · [roadmap](https://github.com/renatomf/axion/blob/main/docs/roadmap.md) · [design docs](https://github.com/renatomf/axion/tree/main/docs/design-docs)
+
+</details>
+
 ---
 
 ## AI Engineering
